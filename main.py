@@ -16,11 +16,18 @@ def cached(key, ttl, fn):
     except Exception as e: return hit[1] if hit else {"error": str(e)}
     CACHE[key] = (now, val); return val
 
-def nse(path):
-    s = requests.Session()
-    s.headers.update({"User-Agent": "Mozilla/5.0", "Accept": "application/json", "Referer": "https://www.nseindia.com/"})
-    s.get("https://www.nseindia.com", timeout=10)
-    return s.get("https://www.nseindia.com/api/" + path, timeout=10).json()
+NSE_H = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36",
+         "Accept": "application/json, text/plain, */*", "Accept-Language": "en-US,en;q=0.9", "Referer": "https://www.nseindia.com/"}
+def nse(path, page=None):
+    last = None
+    for _ in range(3):
+        try:
+            s = requests.Session(); s.headers.update(NSE_H)
+            s.get("https://www.nseindia.com", timeout=10)
+            if page: s.get("https://www.nseindia.com/" + page, timeout=10)
+            return s.get("https://www.nseindia.com/api/" + path, timeout=10).json()
+        except Exception as e: last = e; time.sleep(1)
+    raise last
 
 def quotes(syms, full=False):
     df = yf.download(syms, period="1y" if full else "5d", progress=False, group_by="ticker", auto_adjust=False)
@@ -35,8 +42,8 @@ def quotes(syms, full=False):
     return out
 
 # ---------------- Markets ----------------
-INDICES = {"Nifty 50": "^NSEI", "Sensex": "^BSESN", "Bank Nifty": "^NSEBANK", "Nifty Midcap 100": "NIFTY_MIDCAP_100.NS",
-           "Nifty Smallcap 100": "^CNXSC", "Nifty Financial Services": "NIFTY_FIN_SERVICE.NS", "Nifty Midcap Select": "NIFTY_MID_SELECT.NS"}
+INDICES = {"Nifty 50": "^NSEI", "Sensex": "^BSESN", "Bank Nifty": "^NSEBANK", "Nifty Midcap 100": "NIFTY_MIDCAP_100.NS|^CRSMID",
+           "Nifty Smallcap 100": "^CNXSC|NIFTY_SMLCAP_100.NS", "Nifty Financial Services": "NIFTY_FIN_SERVICE.NS|^CNXFIN", "Nifty Midcap Select": "NIFTY_MID_SELECT.NS"}
 OTHERS = {"India VIX": "^INDIAVIX", "USD/INR": "INR=X", "Brent crude": "BZ=F", "Gold": "GC=F"}
 WORLD = {"DAX": ("^GDAXI", "Europe"), "Dow Jones": ("^DJI", "Americas"), "FTSE 100": ("^FTSE", "Europe"), "Hang Seng": ("^HSI", "Asia"),
          "Nasdaq Composite": ("^IXIC", "Americas"), "Nikkei 225": ("^N225", "Asia"), "S&P 500": ("^GSPC", "Americas"), "Shanghai Composite": ("000001.SS", "Asia")}
@@ -52,13 +59,15 @@ N50 = {"Financial Services": "SHRIRAMFIN AXISBANK BAJAJFINSV KOTAKBANK JIOFIN BA
 N50L = [(s, ind) for ind, v in N50.items() for s in v.split()]
 
 def market():
-    ix = quotes(list(INDICES.values()), True)
+    cand = {k: v.split("|") for k, v in INDICES.items()}
+    ix = quotes([x for v in cand.values() for x in v], True)
+    res = {k: next((x for x in v if x in ix), None) for k, v in cand.items()}
     ot = quotes(list(OTHERS.values()) + [v[0] for v in WORLD.values()] + list(SECTORS.values()) + list(FX.values()))
     st = quotes([s + ".NS" for s, _ in N50L])
     heat = [[s, ind, st[s + ".NS"]["v"], st[s + ".NS"]["p"]] for s, ind in N50L if s + ".NS" in st]
     rows = sorted(([h[0], h[2], h[3]] for h in heat), key=lambda r: -r[2])
     return {"asOf": datetime.now(IST).strftime("%d %b %Y, %H:%M IST"),
-            "indices": {k: dict(ix[s], sym=s) for k, s in INDICES.items() if s in ix},
+            "indices": {k: dict(ix[x], sym=x) for k, x in res.items() if x},
             "others": {k: ot[s] for k, s in OTHERS.items() if s in ot}, "fx": {k: ot[s] for k, s in FX.items() if s in ot},
             "world": [{"name": k, "region": r, **ot[s]} for k, (s, r) in WORLD.items() if s in ot],
             "sectors": sorted(([k, ot[s]["p"]] for k, s in SECTORS.items() if s in ot), key=lambda r: -r[1]),
@@ -247,21 +256,32 @@ def lot_size(sym):
                     if v.strip().isdigit(): return int(v)
     except Exception: pass
     return None
-def option_chain(sym):
-    r = nse("%s?symbol=%s" % ("option-chain-indices" if sym in OPT_IDX else "option-chain-equities", requests.utils.quote(sym)))
-    rec, rows = r["records"], {}
-    for x in rec["data"]:
+def _chain_rows(data, rows, default_exp=None):
+    for x in data:
         ce, pe = x.get("CE") or {}, x.get("PE") or {}
-        rows.setdefault(x["expiryDate"], []).append([x["strikePrice"], ce.get("lastPrice"), ce.get("openInterest"), ce.get("changeinOpenInterest"), ce.get("impliedVolatility"),
-                                                    pe.get("lastPrice"), pe.get("openInterest"), pe.get("changeinOpenInterest"), pe.get("impliedVolatility")])
+        rows.setdefault(x.get("expiryDate") or x.get("expiryDates") or default_exp, []).append([x["strikePrice"], ce.get("lastPrice"), ce.get("openInterest"), ce.get("changeinOpenInterest"),
+            ce.get("impliedVolatility"), pe.get("lastPrice"), pe.get("openInterest"), pe.get("changeinOpenInterest"), pe.get("impliedVolatility")])
+def option_chain(sym):
+    idx = sym in OPT_IDX; q = requests.utils.quote(sym); rows, exp, und, ts = {}, [], None, None
+    try:
+        r = nse("%s?symbol=%s" % ("option-chain-indices" if idx else "option-chain-equities", q), page="option-chain")
+        rec = r["records"]; exp, und, ts = rec["expiryDates"], rec["underlyingValue"], rec.get("timestamp"); _chain_rows(rec["data"], rows)
+        if not rows: raise ValueError("empty")
+    except Exception:                                      # NSE's newer endpoints: expiry list, then one call per expiry
+        rows = {}; exp = nse("option-chain-contract-info?symbol=" + q, page="option-chain")["expiryDates"][:3]
+        for e in exp:
+            rec = nse("option-chain-v3?type=%s&symbol=%s&expiry=%s" % ("Indices" if idx else "Equity", q, e), page="option-chain")["records"]
+            und, ts = rec.get("underlyingValue", und), rec.get("timestamp", ts); _chain_rows(rec["data"], rows, e)
+    if not rows: raise ValueError("option chain empty")
     for k in rows: rows[k].sort(key=lambda z: z[0])
-    exp = rec["expiryDates"]; near = rows[exp[0]]
+    exp = [e for e in exp if e in rows] or list(rows); near = rows[exp[0]]
     pcr = round(sum(z[6] or 0 for z in near) / max(1, sum(z[2] or 0 for z in near)), 2)       # put OI / call OI, nearest expiry
-    return {"symbol": sym, "underlying": rec["underlyingValue"], "time": rec.get("timestamp"), "expiries": exp, "rows": rows, "pcr": pcr, "pcrExpiry": exp[0], "lot": lot_size(sym)}
+    return {"symbol": sym, "underlying": und, "time": ts, "expiries": exp, "rows": rows, "pcr": pcr, "pcrExpiry": exp[0], "lot": lot_size(sym)}
 
 # ---------------- FII/DII history (saved daily into Supabase) ----------------
-SB, SK = os.environ.get("SUPABASE_URL", "").rstrip("/"), os.environ.get("SUPABASE_SERVICE_KEY", "")
-SBH = {"apikey": SK, "Authorization": "Bearer " + SK, "Content-Type": "application/json"}
+SB, SK = os.environ.get("SUPABASE_URL", "").strip().rstrip("/"), os.environ.get("SUPABASE_SERVICE_KEY", "").strip()
+SBH = {"apikey": SK, "Content-Type": "application/json"}
+if SK and not SK.startswith("sb_"): SBH["Authorization"] = "Bearer " + SK      # legacy JWT keys need Bearer; new sb_secret_ keys must not
 def fii_now():
     r = nse("fiidiiTradeReact"); num = lambda v: float(str(v).replace(",", ""))
     if SB and SK and isinstance(r, list):
@@ -310,8 +330,11 @@ NAMES = {"RELIANCE": "Reliance", "TCS": "TCS|Tata Consultancy", "HDFCBANK": "HDF
          "MAXHEALTH": "Max Healthcare"}
 NRE = {k: re.compile(r"\b(?:%s)\b" % v, re.I) for k, v in NAMES.items()}
 RRE = re.compile(r"\b(buy|sell|hold|neutral|overweight|underweight|outperform|underperform|accumulate|reduce|add)\b", re.I)
-TRE = re.compile(r"(?:target(?: price)?|TP)[^0-9]{0,25}?(?:Rs\.?|INR|\u20b9)?\s*([\d,]+(?:\.\d+)?)", re.I)
+TRE = re.compile(r"(?:target(?: price)?|TP)[^0-9]{0,25}?(?:Rs\.?|INR|\u20b9)?\s*(\d[\d,]*(?:\.\d+)?)", re.I)
 RMAP = {"buy": "Buy", "accumulate": "Buy", "add": "Buy", "outperform": "Buy", "overweight": "Buy", "sell": "Sell", "reduce": "Sell", "underperform": "Sell", "underweight": "Sell", "hold": "Hold", "neutral": "Hold"}
+def _f(x):
+    try: return float(str(x).replace(",", ""))
+    except Exception: return None
 def research():
     def one(b):
         f = feedparser.parse("https://news.google.com/rss/search?q=%s&hl=en-IN&gl=IN&ceid=IN:en" % requests.utils.quote('"%s" "target price" when:14d' % b))
@@ -324,7 +347,7 @@ def research():
         rest = re.sub(re.escape(broker), " ", t, flags=re.I)
         syms = [k for k, rx in NRE.items() if rx.search(rest)]; rt = {RMAP[m.lower()] for m in RRE.findall(rest)}
         if len(syms) != 1 or len(rt) != 1 or (syms[0], broker) in seen: continue            # only unambiguous headlines
-        seen.add((syms[0], broker)); m = TRE.search(rest); tg = float(m.group(1).replace(",", "")) if m else None
+        seen.add((syms[0], broker)); m = TRE.search(rest); tg = _f(m.group(1)) if m else None
         calls.append({"symbol": syms[0], "broker": broker, "rating": rt.pop(), "target": tg, "title": t, "link": e.link, "src": e.get("source", {}).get("title", ""),
                       "time": time.strftime("%Y-%m-%d", e.published_parsed) if e.get("published_parsed") else ""})
     px = quotes(list({c["symbol"] + ".NS" for c in calls})) if calls else {}
@@ -357,9 +380,13 @@ def refresh(key: str = ""):       # admin dashboard "Clear cache" button; needs 
     if not os.environ.get("ADMIN_KEY") or key != os.environ["ADMIN_KEY"]: return {"error": "not allowed"}
     CACHE.clear(); return {"ok": True}
 
+def _ix_report():
+    m = market()["indices"]; miss = [k for k in INDICES if k not in m]
+    return "%d/%d%s" % (len(m), len(INDICES), " missing: " + ", ".join(miss) if miss else "")
+
 @app.get("/api/health")
 def health():     # open /api/health to see which data source works and which fails
-    tests = {"market": lambda: len(market()["indices"]), "stock": lambda: bool(stock("RELIANCE.NS", "1D")["closes"]),
+    tests = {"market": _ix_report, "stock": lambda: bool(stock("RELIANCE.NS", "1D")["closes"]),
              "fundamentals": lambda: bool(fundamentals("RELIANCE.NS")["pl"]), "ipos": lambda: len(ipos()), "ipo_past": lambda: len(past_ipos(60)),
              "fii": lambda: len(nse("fiidiiTradeReact")), "holidays": lambda: len(nse("holiday-master?type=trading").get("CM", [])),
              "news": lambda: len(news()), "funds": lambda: len(funds()), "option_chain": lambda: option_chain("NIFTY")["pcr"], "rbi": lambda: len(rbi()["policy"]), "research": lambda: len(research()), "fii_history": lambda: len(fii_history())}
