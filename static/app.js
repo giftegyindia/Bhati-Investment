@@ -1,6 +1,6 @@
 // ---- SETUP: apni values yaha daalein ----
-var SUPA_URL="", SUPA_KEY="";          // Supabase: Project Settings > API
-var WA="91XXXXXXXXXX";                 // apna WhatsApp number (country code ke saath, bina +)
+var SUPA_URL="https://amzzfyqyrrniiuebistx.supabase.co", SUPA_KEY="sb_publishable_R57nAE9c3An_B-Q9TIZWIA_B3aN4gQT";          // Supabase: Project Settings > API
+var WA="917742411438";                 // apna WhatsApp number (country code ke saath, bina +)
 // -----------------------------------------
 var sb=SUPA_URL?supabase.createClient(SUPA_URL,SUPA_KEY,{auth:{flowType:"pkce"}}):null,user=null,cache={},app=document.getElementById("app");
 function $(i){return document.getElementById(i)}
